@@ -1,245 +1,168 @@
 import * as Discord from "discord.js";
-import * as fs from "fs"
-import * as argv from "argv"
-import {isValid, JsonRuntimeType, validate} from 'ts-json-validator';
-import {LangTypeFormat, LangType,  ServerSettingsFormat} from "./JsonType";
-import {HttpServer} from "./HttpServer"
+import * as fs from "fs";
+import { LangType, ServerSettingsType } from "./JsonType";
 import GuildState from "./GuildState";
-import {isThisCommand} from "./Utils"
-const JSON5 = require('json5');
-const util = require('util');
+import { isThisCommand } from "./Utils";
+import {
+    loadBotConfig,
+    loadAndSetSysLangTxt,
+    getDefaultSysLangTxt,
+} from "./config";
+
 const Log4js = require("log4js");
 Log4js.configure("log-config.json");
 const logger = Log4js.getLogger("system");
 
-argv.option([
-    {
-        name:  'server_setting',
-        short: 's',
-        type: 'list,path',
-        description :'Specify the location of your own server configuration file.',
-        example: "'-s local_private/my_server_settings.json5'"
-    }
-]);
-const arg = argv.run();
-
-const ServerSetting = loadAndSetServerSetting('./server_settings/default.json5', arg.options["server_setting"]);
-const SysLangTxt = loadAndSetSysLangTxt("./lang/" + ServerSetting.system_lang + ".json5");
-
-if (SysLangTxt    == null) { throw new Error('SysLangTxt is Wrong! lang:' + ServerSetting.system_lang);}
-
-const clients = [new Discord.Client(), new Discord.Client()];
-const Guilds: { [key: string]: GuildState | null; } = {};
-
-clients[0].on("ready", () => {logger.info("Login! ", clients[0].user ? clients[0].user.username : "");});
-clients[1].on("ready", () => {logger.info("Login! ", clients[1].user ? clients[1].user.username : "");});
-
-if (ServerSetting.environment_heroku == "true"){
-    const httpServer = new HttpServer(ServerSetting, SysLangTxt);
-}
-
-function loadAndSetSysLangTxt(path : string, LangTxt ?: LangType){
-    const data = fs.readFileSync(path, 'utf-8');
-    const json5 = JSON5.parse(data);
-    try {
-        const ret = validate(LangTypeFormat, json5);
-        if(ret != null) LangTxt = ret;
-        return ret;
-    } catch (e) {
-        logger.error(e);
+// チャンネルへの安全なテキスト送信
+function sendChannelMessage(channel: Discord.Channel, content: string) {
+    if ("send" in channel && typeof (channel as any).send === "function") {
+        (channel as any).send(content).catch((e: any) => logger.error("Failed to send message: ", e));
     }
 }
 
-function get_env(str : string){
-    let res = "";
-    if(str.startsWith('$')){
-        str = str.substring(1);
-        if(!(str in process.env)) throw new Error("Env " + str + " doesn't exist!");
-        const e = process.env[str];
-        if(e == null) throw new Error("Env " + str + "doesn't exist!");
-        res = e;
-    } else {
-        res = str.substring(1)
-    }
-    return res;
-}
+// メインエントリポイント
+export async function main() {
+    const config = loadBotConfig();
+    const langPath = "./lang/" + config.systemLang + ".json5";
+    const sysLangTxt: LangType = fs.existsSync(langPath)
+        ? loadAndSetSysLangTxt(langPath) ?? getDefaultSysLangTxt()
+        : getDefaultSysLangTxt();
 
-function isValidJsonRuntimeType(runtimeType: JsonRuntimeType, obj: any): boolean {
-    switch (runtimeType) {
-    case 'null':
-        if(obj === null) return true;
-        break;
-    case 'boolean':
-    case 'number':
-    case 'string':
-        if(typeof obj === runtimeType) return true;
-        break;
-    default:
-        switch (runtimeType.base) {
-        case 'literal':
-            if(obj === runtimeType.value) return true;
-            break;
-        case 'optional':
-            if(obj === undefined) return true;
-            if(isValid(runtimeType.element, obj)) return true;
-            break;
-        case "union":
-            if(runtimeType.elements.some((t) => isValid(t, obj))) return true;
-            break;
-        case "array":
-            if(obj instanceof Array && obj.every((e) => isValid(runtimeType.element, e))) return true;
-            break;
-        case "tuple":
-            const res = obj instanceof Array &&
-                runtimeType.elements.length === obj.length &&
-                runtimeType.elements.every((typ, i) => isValid(typ, obj[i]));
-            if(res) return true;
-            break;
-        case "object":
-            if (obj === null || typeof obj !== 'object') {
-            } else if(Object.entries(runtimeType.keyValues).every(([key, typ]) => isValidJsonRuntimeType(typ, obj[key]))){
-                return true;
+    // 擬似ServerSettings (GuildStateの後方互換用)
+    const serverSetting: ServerSettingsType = {
+        system_lang: config.systemLang,
+        token1: config.tokenEar,
+        token2: config.tokenMouth,
+        auto_voice_link: config.autoVoiceLink,
+        environment_heroku: "false",
+        http: { addr: "127.0.0.1", ip: "127.0.0.1", http_port: "0" },
+    };
+
+    // Discordクライアントの初期化 (Gateway Intents)
+    const clientOptions: Discord.ClientOptions = {
+        intents: [
+            Discord.GatewayIntentBits.Guilds,
+            Discord.GatewayIntentBits.GuildMessages,
+            Discord.GatewayIntentBits.MessageContent,
+            Discord.GatewayIntentBits.GuildVoiceStates,
+        ],
+    };
+
+    const earClient = new Discord.Client(clientOptions);
+    const mouthClient = new Discord.Client(clientOptions);
+    const clients = [earClient, mouthClient];
+    const Guilds: { [guildId: string]: GuildState | null } = {};
+
+    earClient.on("ready", () => {
+        logger.info("耳Bot Login: ", earClient.user ? earClient.user.username : "");
+    });
+    mouthClient.on("ready", () => {
+        logger.info("口Bot Login: ", mouthClient.user ? mouthClient.user.username : "");
+    });
+
+    // メッセージ受信ハンドラ
+    async function on_message(isEar: boolean, message: Discord.Message) {
+        if (!earClient.user || !mouthClient.user) return;
+        if (message.author.id === earClient.user.id || message.author.id === mouthClient.user.id) return;
+
+        // 疎通確認コマンド
+        if (message.content.startsWith("^ping-ear") || message.content.startsWith("^ping1")) {
+            if (isEar) sendChannelMessage(message.channel, "pong ear! (耳Bot正常)");
+            return;
+        }
+        if (message.content.startsWith("^ping-mouth") || message.content.startsWith("^ping2")) {
+            if (!isEar) sendChannelMessage(message.channel, "pong mouth! (口Bot正常)");
+            return;
+        }
+        if (message.content.startsWith("^ping")) {
+            sendChannelMessage(message.channel, "pong! (転送Bot稼働中)");
+            return;
+        }
+
+        // コマンドは耳Bot側でのみ処理
+        if (!isEar) return;
+        if (!message.guild) return;
+
+        const guildId = message.guild.id;
+
+        // メンションまたはロール指定の確認
+        let roleCheck = false;
+        for (const [, role] of message.mentions.roles) {
+            if (role != null) {
+                roleCheck = roleCheck || role.name === earClient.user.username;
             }
-            break;
         }
-    }
-    logger.error("runtimeType :", runtimeType);
-    logger.error("obj type    :", typeof obj);
-    logger.error("obj         :", obj);
-    throw new Error("Json Type parse error!!");
-}
+        const isMentioned = message.mentions.users.has(earClient.user.id) || roleCheck;
 
-function loadAndSetServerSetting(default_path : string, server_setting_files : any){
-    var files : string[] = [default_path];
-    if(server_setting_files instanceof Array){
-        for(const f of server_setting_files){
-            if(typeof f !== 'string') continue;
-            files.push(f);
-        }
-    }
-    let resTmp : any = new Object();
-    for(const path of files){
-        const rawFile = fs.readFileSync(path, 'utf-8');
-        const jsonObj = JSON5.parse(rawFile);
-        Object.assign(resTmp, jsonObj);
-        resTmp = validate(ServerSettingsFormat, resTmp);
-        if (resTmp == null) { 
-            isValidJsonRuntimeType(ServerSettingsFormat.runtimeType, resTmp);
-            throw new Error('ServerSetting is Wrong! File : ' + path);
-        }
-    }
-    let res = validate(ServerSettingsFormat, resTmp);
-    if (res == null) throw new Error('ServerSetting is Wrong!');
-    res.token1 = get_env(res.token1);
-    res.token2 = get_env(res.token2);
-    res.environment_heroku = get_env(res.environment_heroku);
-    res.http.addr = get_env(res.http.addr);
-    res.http.ip        = get_env(res.http.ip);
-    if(res.environment_heroku == "true"){
-        res.http.http_port = get_env("$PORT");
-    }else{
-        res.http.http_port = get_env(res.http.http_port);
-    }
-    return res;
-}
+        if (isMentioned) {
+            const guildEar = message.guild;
+            const memberEar = await guildEar.members.fetch(message.author.id);
 
-async function on_message(bid : number, message : Discord.Message){
-    if (clients[0].user == null || message.author.id == clients[0].user.id) return;
-    if (clients[1].user == null || message.author.id == clients[1].user.id) return;
-    if (message.content.startsWith('^ping1')) {
-        if(bid == 0) message.channel.send("pong 1!");
-        return;
-    }
-    if (message.content.startsWith('^ping2')) {
-        if(bid == 1) message.channel.send("pong 2!");
-        return;
-    }
-    if (message.content.startsWith('^ping')) {
-        message.channel.send("pong!"); return;
-    }
-    if(bid == 1) return;
-    
-    const message_channel = message.channel;
-    if(SysLangTxt != null && ('parentID' in message_channel)){
-        const SrvLangTxt : LangType = SysLangTxt;
-        const paID = message_channel.parentID;
-
-        if(paID != null){
-            const u = clients[0].user;
-            
-            if(message.guild == null){
+            if (memberEar.voice.channel == null && isThisCommand(message.content, sysLangTxt.sys.cmd_disconnect_voice) < 0) {
+                sendChannelMessage(message.channel, sysLangTxt.sys.Unconnect_Voice_Err);
                 return;
             }
 
-            var rolecheck = false;
-
-            for(var key of message.mentions.roles.keys()){
-                var role = message.mentions.roles.get(key);
-                if(role != null){
-                    rolecheck = rolecheck || role.name == clients[0].user.username;
-                }
+            if (Guilds[guildId] != null) {
+                await Guilds[guildId]!.command(message);
+                return;
             }
 
-            if(message.guild && (message.mentions.users.find(mu => mu.id == u.id) || rolecheck)){
-                const guild1 = message.guild;
-                const member1 = await guild1.members.fetch(message.author.id);
+            const guildMouth = mouthClient.guilds.cache.get(guildId);
+            if (guildMouth != null) {
+                const memberMouth = await guildMouth.members.fetch(message.author.id);
+                const cmemberEar = await guildEar.members.fetch(earClient.user.id);
+                const cmemberMouth = await guildMouth.members.fetch(mouthClient.user.id);
+                const voiceChannelEar = memberEar.voice.channel;
+                const voiceChannelMouth = memberMouth.voice.channel;
+                const textChannel = message.channel;
 
-                if(member1.voice.channel == null && isThisCommand(message.content, SrvLangTxt.sys.cmd_disconnect_voice) < 0){
-                    message.channel.send(SrvLangTxt.sys.Unconnect_Voice_Err);
-                    return;
-                }
-
-                if(Object.keys(Guilds).find((v : string ) => v == paID) != null){
-                    if(Guilds[paID] != null){
-                        await Guilds[paID]!.command(message);
-                        return;
-                    }
-                }
-                if(guild1 != null){
-                    let guild2 = clients[1].guilds.cache.find(g => g.id == guild1.id);
-                    if(guild2 != null){
-                        const member1 = await guild1.members.fetch(message.author.id);
-                        const member2 = await guild2.members.fetch(message.author.id);
-                        const cmember1 = await guild1.members.fetch(clients[0].user.id);
-                        const cmember2 = await guild2.members.fetch(clients[1].user.id);
-                        const voice_channel = member1.voice.channel;
-                        const voice_channel2 = member2.voice.channel;
-                        const text_channel = message.channel;
-                        if(voice_channel != null && voice_channel2 != null && text_channel != null){
-                            Guilds[paID] = new GuildState(clients, cmember1, cmember2, Guilds, message.guild, guild2, text_channel, voice_channel, voice_channel2, SrvLangTxt, ServerSetting);
-                            await Guilds[paID]!.command(message);
-                        }else{
-                            message.channel.send(SrvLangTxt.sys.Connect_Voice_Err);
-                        }
-
-                        return
-                    }
+                if (voiceChannelEar != null && voiceChannelMouth != null && textChannel.isTextBased()) {
+                    Guilds[guildId] = new GuildState(
+                        clients,
+                        cmemberEar,
+                        cmemberMouth,
+                        Guilds,
+                        guildEar,
+                        guildMouth,
+                        textChannel,
+                        voiceChannelEar,
+                        voiceChannelMouth,
+                        sysLangTxt,
+                        serverSetting
+                    );
+                    await Guilds[guildId]!.command(message);
+                } else {
+                    sendChannelMessage(message.channel, sysLangTxt.sys.Connect_Voice_Err);
                 }
             }
         }
     }
-}
 
-async function release_guilds(){
-    setInterval(() => {
-        let keys = new Array();
-        for (let key in Guilds) {
-            if(Guilds[key] != null){
-                const result = Guilds[key]!.checkIdle();
-                if(result == 1) Guilds[key] = null;
+    // 定期的なアイドル状態ギルドのクリーンアップ
+    function release_guilds() {
+        setInterval(() => {
+            for (const key in Guilds) {
+                if (Guilds[key] != null) {
+                    const result = Guilds[key]!.checkIdle();
+                    if (result === 1) Guilds[key] = null;
+                }
             }
-        }
-    }, 1000 * 10);
+        }, 1000 * 10);
+    }
+
+    earClient.on("messageCreate", async (message) => await on_message(true, message));
+    mouthClient.on("messageCreate", async (message) => await on_message(false, message));
+    earClient.on("ready", async () => release_guilds());
+
+    await earClient.login(config.tokenEar);
+    await mouthClient.login(config.tokenMouth);
 }
 
-
-clients[0].on("message", async message => await on_message(0, message));
-clients[1].on("message", async message => await on_message(1, message));
-clients[0].on("ready",   async () => await release_guilds());
-
-
-const token1 = ServerSetting.token1;
-const token2 = ServerSetting.token2;
-
-clients[0].login(token1)
-clients[1].login(token2)
+// 直接スクリプトとして実行された場合に起動
+if (require.main === module) {
+    main().catch((e) => {
+        logger.error("Failed to start application: ", e);
+        process.exit(1);
+    });
+}

@@ -3,6 +3,9 @@ node_modules/
 *local_private/
 .vscode/
 
+.env
+*.local
+log/
 media
 !media/david.ja
 log/system.log
